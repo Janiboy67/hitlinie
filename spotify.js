@@ -74,7 +74,7 @@ const Spotify = (() => {
   }
   function logout() {
     store.set('token', null); store.set('device', null); device = null;
-    player?.disconnect(); player = null; sdkId = null;
+    expected = null; dropPlayer();
   }
 
   function initPlayer() {
@@ -86,6 +86,12 @@ const Spotify = (() => {
       player.addListener('ready', e => { sdkId = e.device_id; });
       player.addListener('not_ready', () => { sdkId = null; });
       player.addListener('autoplay_failed', () => { blocked = true; });
+      // Nach dem Songende hängt Spotify gern etwas anderes an: sofort stoppen.
+      const own = player;
+      player.addListener('player_state_changed', s => {
+        if (own !== player || device || !expected || !s || s.paused || matches(s.track_window?.current_track)) return;
+        expected = null; own.pause(); api_.onStop?.();
+      });
       player.addListener('initialization_error', () => { sdkError = 'Dieser Browser kann Spotify nicht direkt abspielen. Wähle unter „Wiedergabe“ ein anderes Gerät.'; });
       player.addListener('authentication_error', () => { sdkError = 'Die Spotify-Anmeldung ist abgelaufen. Bitte neu verbinden.'; });
       player.addListener('account_error', () => { sdkError = 'Zum Abspielen braucht das Konto Spotify Premium.'; });
@@ -128,35 +134,62 @@ const Spotify = (() => {
     }
     throw fail('notfound', 'Song nicht gefunden');
   }
-  async function sdkPlaying(ms) {
-    for (const end = Date.now() + ms; Date.now() < end && !blocked; await wait(250)) {
-      const s = await player?.getCurrentState();
-      if (s && !s.paused) return true;
+  // Läuft wirklich dieser Song? Spotify liefert für manche Länder eine andere ID, darum zählt auch der Name.
+  const isTrack = (t, track, song) => !!t && (t.uri === track.uri || t.linked_from?.uri === track.uri || !!pick([{ ...t, is_playable: true }], song));
+  let expected = null;                     // { track, song }: nur dieser Song darf gerade laufen
+  const matches = t => !!expected && isTrack(t, expected.track, expected.song);
+
+  async function sdkState() { const s = await player?.getCurrentState(); return s && { paused: s.paused, track: s.track_window?.current_track }; }
+  async function deviceState() { const s = await api('GET', '/me/player'); return s && { paused: !s.is_playing, track: s.item }; }
+  // Wartet, bis der richtige Song läuft. 'ok' | 'paused' (richtiger Song, aber stumm) | 'wrong'
+  async function confirm(read, ms, step) {
+    let last = 'wrong';
+    for (const end = Date.now() + ms; Date.now() < end;) {
+      await wait(step);
+      const s = await read();
+      last = s && matches(s.track) ? (s.paused ? 'paused' : 'ok') : 'wrong';
+      if (last === 'ok' || (last === 'paused' && blocked)) return last;
     }
-    return false;
+    return last;
   }
-  async function play(track) {
-    let id = device?.id;
-    blocked = false;
-    if (!id) {
+  function dropPlayer() { player?.disconnect(); player = null; sdkId = null; }
+
+  async function play(track, song) {
+    expected = null; blocked = false;
+    if (!device) {
       for (let i = 0; i < 40 && !sdkId && !sdkError; i++) await wait(250);
       if (!sdkId) throw fail('device', sdkError || 'Der Player ist noch nicht bereit. Tippe gleich noch einmal.');
-      id = sdkId;
     }
-    const start = () => api('PUT', '/me/player/play?device_id=' + encodeURIComponent(id), { uris: [track.uri], position_ms: 0 });
-    try { await start(); }
-    catch (e) { if (e.code !== 'device') throw e; await wait(1200); await start(); }
-    if (device) return;
-    if (await sdkPlaying(4000)) return;
-    blocked = false;
-    await player.resume();
-    if (!await sdkPlaying(2000)) throw fail('tap', 'Dein Handy hat den Ton noch blockiert. Tippe noch einmal auf die Platte.');
+    const target = device;
+    const start = () => api('PUT', '/me/player/play?device_id=' + encodeURIComponent(target ? target.id : sdkId), { uris: [track.uri], position_ms: 0 });
+    // Spotify bestätigt Befehle manchmal, ohne den Song zu wechseln. Darum prüfen und notfalls erneut senden.
+    for (let tries = 0; tries < 3; tries++) {
+      try { await start(); }
+      catch (e) { if (e.code !== 'device' || tries === 2) throw e; await wait(1200); continue; }
+      expected = { track, song };
+      let r = target ? await confirm(deviceState, 4000, 900) : await confirm(sdkState, 3500, 200);
+      if (r === 'paused' && !target) {     // richtiger Song, nur noch stumm
+        blocked = false; await player.resume();
+        r = await confirm(sdkState, 2000, 200);
+        if (r !== 'ok') { expected = null; throw fail('tap', 'Dein Handy hat den Ton noch blockiert. Tippe noch einmal auf die Platte.'); }
+      }
+      if (r === 'ok') return;
+      expected = null;
+    }
+    if (target) { await Promise.resolve(pause()).catch(() => {}); throw fail('stuck', 'Das Gerät spielt den neuen Song nicht ab. Tippe noch einmal.'); }
+    dropPlayer(); initPlayer();            // Player hängt: neu aufbauen, der nächste Tipp schaltet den Ton frei
+    throw fail('stuck', 'Spotify hat sich verschluckt. Tippe noch einmal auf die Platte.');
   }
   const pause = () => device ? api('PUT', '/me/player/pause?device_id=' + encodeURIComponent(device.id)) : player?.pause();
-  const resume = () => device ? api('PUT', '/me/player/play?device_id=' + encodeURIComponent(device.id)) : player?.resume();
+  async function resume(track, song) {
+    const s = await (device ? deviceState() : sdkState());
+    if (!s || !matches(s.track)) return play(track, song);   // nie einen fremden Song fortsetzen
+    return device ? api('PUT', '/me/player/play?device_id=' + encodeURIComponent(device.id)) : player.resume();
+  }
   const restart = () => device ? api('PUT', '/me/player/seek?position_ms=0&device_id=' + encodeURIComponent(device.id)) : player?.seek(0);
   const devices = async () => ((await api('GET', '/me/player/devices'))?.devices || []).filter(d => d.id && d.id !== sdkId && !d.is_restricted);
   const setDevice = d => { device = d; store.set('device', d); };
 
-  return { store, redirectUri, clientId, loggedIn, login, logout, handleRedirect, initPlayer, unlock, find, play, pause, resume, restart, devices, setDevice, get device() { return device; }, _pick: pick };
+  const api_ = { store, redirectUri, clientId, loggedIn, login, logout, handleRedirect, initPlayer, unlock, find, play, pause, resume, restart, devices, setDevice, get device() { return device; }, _pick: pick, onStop: null };
+  return api_;
 })();

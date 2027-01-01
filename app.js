@@ -77,7 +77,7 @@ async function startSong() {
       catch (e) { if (e.code !== 'notfound' || tries > 5) throw e; if (my !== ticket) return; nextSong(); }
     }
     if (my !== ticket) return;
-    await Spotify.play(G.track);
+    await Spotify.play(G.track, G.song);
     if (my !== ticket) { Promise.resolve(Spotify.pause()).catch(() => {}); return; }
     playing = true; G.phase = 'place'; save();
   } catch (e) { if (my === ticket) { toast(e.message); if (e.code === 'auth') settings(); } }
@@ -88,13 +88,14 @@ async function audio(what) {
   if (!playing && what === 'toggle') Spotify.unlock();
   busy = true;
   try {
-    if (what === 'restart') { await Spotify.restart(); if (!playing) await Spotify.resume(); playing = true; }
+    if (what === 'restart') { if (!playing) await Spotify.resume(G.track, G.song); await Spotify.restart(); playing = true; }
     else if (playing) { await Spotify.pause(); playing = false; }
-    else if (stale) { G.track ||= await Spotify.find(G.song); save(); await Spotify.play(G.track); playing = true; stale = false; }
-    else { await Spotify.resume(); playing = true; }
+    else if (stale) { G.track ||= await Spotify.find(G.song); save(); await Spotify.play(G.track, G.song); playing = true; stale = false; }
+    else { await Spotify.resume(G.track, G.song); playing = true; }
   } catch (e) { toast(e.message || 'Das hat nicht geklappt.'); }
   busy = false; render();
 }
+Spotify.onStop = () => { playing = false; stale = true; render(); };
 let stale = true;                          // nach Neuladen muss der Song neu gestartet werden
 
 /* ---------- Bausteine ---------- */
@@ -104,7 +105,10 @@ function disc(text, cls = '', attrs = '', label = 'Tippen') {
   const icon = cls.includes('playing') ? '<path d="M178 172h15v56h-15zM207 172h15v56h-15z"/>' : '<path d="M182 166l46 34-46 34z"/>';
   return `<button class="disc ${cls}" ${attrs} aria-label="${esc(label)}"><svg viewBox="0 0 400 400" aria-hidden="true"><circle cx="200" cy="200" r="198" fill="#1b1320"/><path d="M200 200L60 60A198 198 0 0 1 130 15zM200 200L340 340A198 198 0 0 1 270 385z" fill="#fff" opacity=".09"/>${text ? '' : grooves}<g class="spin">${ring}<circle cx="200" cy="200" r="98" fill="var(--c)"/><circle cx="200" cy="200" r="86" fill="none" stroke="#1b1320" stroke-width="3" stroke-dasharray="18 9"/></g><circle cx="200" cy="200" r="56" fill="#fffdf7"/><g fill="#1b1320">${icon}</g></svg></button>`;
 }
-const card = (s, isNew) => `<li class="card ${isNew ? 'new' : ''}"><div class="big">${s.year}</div><span><b>${esc(s.title)}</b>${esc(s.artist)}</span></li>`;
+const record = (s, cls = '') => `<i class="rec ${cls}"><em>${s.year}</em></i>`;
+// Plattensammlung oben: alle gewonnenen Schallplatten, älteste zuerst
+const shelf = (i, isNew) => `<div class="shelf" aria-label="Schallplatten von ${esc(G.players[i].name)}">${G.players[i].line.map(s => record(s, s.id === isNew ? 'hot' : '')).join('')}</div>`;
+const card = (s, isNew) => `<li class="card ${isNew ? 'new' : ''}">${record(s)}<span><b>${esc(s.title)}</b>${esc(s.artist)}</span></li>`;
 const topbar = left => `<div class="top"><b>${left}</b><button data-do="menu">Menü</button></div>`;
 const chips = p => G.opt.chips ? ` · ${p.chips} ${p.chips === 1 ? 'Chip' : 'Chips'}` : '';
 const scores = () => `<div class="score">${G.players.map((p, i) => `<div style="--p:${color(i)}"><span>${esc(p.name)}</span><small>${p.line.length} von ${G.opt.goal}${chips(p)}</small></div>`).join('')}</div>`;
@@ -140,7 +144,7 @@ const views = {
     return `<div class="top"><button data-do="home">Zurück</button></div><h2>Wer spielt mit?</h2>
       <div class="players">${s.names.map((x, i) => `<div><input id="n${i}" data-name="${i}" maxlength="14" autocomplete="off" aria-label="Name von Spieler ${i + 1}" style="--p:${color(i)}" value="${esc(x)}"><button data-do="del" data-i="${i}" aria-label="Spieler ${i + 1} entfernen" ${s.names.length < 3 ? 'disabled' : ''}>−</button></div>`).join('')}</div>
       <button data-do="add" ${s.names.length > 9 ? 'disabled' : ''}>Spieler hinzufügen</button>
-      <div class="field stack"><label>Karten zum Sieg<select id="goal" data-set="goal">${[5, 7, 10, 12].map(v => o(v, v + ' Karten', s.goal)).join('')}</select></label>
+      <div class="field stack"><label>Schallplatten zum Sieg<select id="goal" data-set="goal">${[5, 7, 10, 12].map(v => o(v, v + ' Schallplatten', s.goal)).join('')}</select></label>
       <label>Zeitraum<select id="from" data-set="from">${o(0, 'Alle Jahrzehnte', s.from)}${o(1980, 'Ab 1980', s.from)}${o(2000, 'Ab 2000', s.from)}</select></label>
       ${[['welt', 'Internationale Hits'], ['de', 'Deutsche Hits'], ['chips', 'Mit Chips spielen'], ['voice', 'Ansagen vorlesen']].map(([k, t]) => `<label class="check"><input type="checkbox" id="${k}" data-set="${k}" ${s[k] ? 'checked' : ''}>${t}</label>`).join('')}</div>
       <div class="foot"><p class="mid" id="count">${countText(n)}</p><button class="main" data-do="start" ${ready(n) ? '' : 'disabled'}>Los geht’s</button></div>`;
@@ -148,14 +152,14 @@ const views = {
   game() { return views[G.phase](); },
   turn() {
     const p = cur(), t = `${p.name}, du bist dran · `;
-    return `${topbar(`${p.line.length} von ${G.opt.goal} Karten${chips(p)}`)}<div class="grow mid"><h1>${esc(p.name)}, du bist dran</h1>
+    return `${topbar(`${p.line.length} von ${G.opt.goal} Schallplatten${chips(p)}`)}${shelf(G.turn)}<div class="grow mid"><h1>${esc(p.name)}, du bist dran</h1>
       ${disc(t + t, busy ? 'playing' : '', `data-do="play" ${busy ? 'disabled' : ''}`, 'Song abspielen')}
       <p><b>${busy ? 'Song wird geladen …' : online() ? 'Tippe auf die Platte, dann startet der Song.' : 'Tippe auf die Platte. Ohne Spotify zeigt sie dir den Titel statt der Musik.'}</b></p></div>
-      ${G.opt.chips && p.chips >= 3 && !busy ? '<button data-do="buy">Karte kaufen für 3 Chips</button>' : ''}`;
+      ${G.opt.chips && p.chips >= 3 && !busy ? '<button data-do="buy">Schallplatte kaufen für 3 Chips</button>' : ''}`;
   },
   place() {
     const p = cur();
-    return `${topbar(esc(p.name) + chips(p))}${nowPlaying('Wo gehört der Song hin?')}${lineup(p.line, G.gap, 'gap')}
+    return `${topbar(esc(p.name) + chips(p))}${shelf(G.turn)}${nowPlaying('Wo gehört der Song hin?')}${lineup(p.line, G.gap, 'gap')}
       <div class="foot"><button class="main" data-do="confirm" ${G.gap == null ? 'disabled' : ''}>Hier einordnen</button>
       ${G.opt.chips && p.chips > 0 ? '<button class="plain" data-do="skip">Anderer Song für 1 Chip</button>' : ''}</div>`;
   },
@@ -164,15 +168,16 @@ const views = {
     if (G.thief != null) return `${topbar(esc(G.players[G.thief].name) + ' zweifelt')}${nowPlaying('Wo gehört er wirklich hin?')}${lineup(cur().line, G.thiefGap, 'thiefgap', G.gap)}
       <div class="foot"><button class="main" data-do="reveal" ${G.thiefGap == null ? 'disabled' : ''}>Auflösen</button><button class="plain" data-do="nodoubt">Doch nicht zweifeln</button></div>`;
     return `${topbar(esc(cur().name) + ' hat gelegt')}${nowPlaying('Zweifelt jemand?')}
-      <div class="grow"><p>Wer glaubt, dass der Platz falsch ist, setzt 1 Chip und zeigt den richtigen. Stimmt das, wandert die Karte in den eigenen Zeitstrahl.</p>
+      <div class="grow"><p>Wer glaubt, dass der Platz falsch ist, setzt 1 Chip und zeigt den richtigen. Stimmt das, wandert die Schallplatte in den eigenen Zeitstrahl.</p>
       <div class="stack">${others.map(x => `<button data-do="thief" data-i="${x.i}" style="background:${color(x.i)}">${esc(x.p.name)} zweifelt</button>`).join('')}</div></div>
       <div class="foot"><button class="main" data-do="reveal">Niemand, auflösen</button><button class="plain" data-do="back">Platz noch ändern</button></div>`;
   },
   reveal() {
     const s = G.song, p = cur(), w = winner(), t = G.thief != null ? G.players[G.thief].name : '';
-    const msg = { right: `Richtig, ${p.name}!`, stolen: `${t} holt sich die Karte!`, wrong: `Leider falsch, ${p.name}.` }[G.result];
+    const own = G.result === 'stolen' ? G.thief : G.turn;
+    const msg = { right: `Richtig, ${p.name}!`, stolen: `${t} holt sich die Schallplatte!`, wrong: `Leider falsch, ${p.name}.` }[G.result];
     const nx = G.players[(G.turn + 1) % G.players.length].name;
-    return `${topbar('Auflösung')}<div class="grow mid"><h2>${esc(msg)}</h2><div class="big year">${s.year}</div>
+    return `${topbar('Auflösung')}${shelf(own, s.id)}<div class="grow mid"><h2>${esc(msg)}</h2><div class="big year">${s.year}</div>
       ${G.track?.img ? `<img class="cover" src="${esc(G.track.img)}" alt="Albumcover">` : ''}<p><b style="font-size:22px">${esc(s.title)}</b><br>${esc(s.artist)}</p>
       ${G.track?.url ? `<a href="${esc(G.track.url)}" target="_blank" rel="noopener" style="color:inherit;font-weight:700;padding:10px">Bei Spotify anhören</a>` : ''}</div>
       ${online() && G.track && G.opt.chips && p.chips < MAX_CHIPS || G.bonus ? `<button data-do="bonus" aria-pressed="${G.bonus}">${G.bonus ? 'Chip gutgeschrieben, zurücknehmen' : 'Titel und Interpret gewusst: 1 Chip'}</button>` : ''}
@@ -204,12 +209,12 @@ const announce = () => speak(`${cur().name}, du bist dran.`);
 /* ---------- Dialoge ---------- */
 function open(html) { dlg.innerHTML = `<div class="stack">${html}</div>`; if (!dlg.open) dlg.showModal(); dlg.scrollTop = 0; }
 const rules = () => open(`<h2>Spielregeln</h2><ol>
-  <li>Legt das Handy in die Mitte. Jeder hat zu Beginn eine Karte mit Jahreszahl.</li>
+  <li>Legt das Handy in die Mitte. Jeder hat zu Beginn eine Schallplatte mit Jahreszahl.</li>
   <li>Wer dran ist, tippt auf die Platte und hört den Song.</li>
-  <li>Dann wählt man den Platz im eigenen Zeitstrahl: vor, zwischen oder nach den Karten, die schon liegen.</li>
-  <li>Stimmt der Platz, bleibt die Karte. Bei gleichem Jahr zählen beide Seiten.</li>
-  <li>Wer zuerst genug Karten hat, gewinnt.</li></ol>
-  <p><b>Chips:</b> Jeder startet mit 2, höchstens 5 sind möglich. 1 Chip tauscht den Song oder lässt dich einen fremden Platz anzweifeln. 3 Chips kaufen eine Karte. Wer am Zug ist und Titel und Interpret laut nennt, bekommt 1 Chip.</p>
+  <li>Dann wählt man den Platz im eigenen Zeitstrahl: vor, zwischen oder nach den Schallplatten, die schon liegen.</li>
+  <li>Stimmt der Platz, gehört dir die Schallplatte. Bei gleichem Jahr zählen beide Seiten.</li>
+  <li>Wer zuerst genug Schallplatten hat, gewinnt.</li></ol>
+  <p><b>Chips:</b> Jeder startet mit 2, höchstens 5 sind möglich. 1 Chip tauscht den Song oder lässt dich einen fremden Platz anzweifeln. 3 Chips kaufen eine Schallplatte. Wer am Zug ist und Titel und Interpret laut nennt, bekommt 1 Chip.</p>
   <button class="main" data-do="close">Alles klar</button>`);
 const menu = () => open(`<h2>Menü</h2>${scores()}<button data-do="turnview">Ansicht umdrehen</button><button data-do="voice">Ansagen ${G.opt.voice ? 'ausschalten' : 'einschalten'}</button><button data-do="rules">Spielregeln</button>${CONFIG.PREVIEW ? '' : '<button data-do="settings">Spotify und Wiedergabe</button>'}<button data-do="home">Zur Startseite</button><button class="main" data-do="close">Weiterspielen</button>`);
 async function settings() {
